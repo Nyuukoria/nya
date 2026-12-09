@@ -64,11 +64,12 @@ export function keepOnlyWhiteboardImages(urls: Iterable<string>): void {
   }
 }
 
-export async function optimiseWhiteboardImageUpload(file: File): Promise<File> {
+export async function optimiseWhiteboardImageUpload(file: File, onSize?: (size: { width: number; height: number }) => void): Promise<File> {
   if (!file.type.startsWith('image/') || /(?:gif|svg)/i.test(file.type) || typeof createImageBitmap === 'undefined') return file
   let bitmap: ImageBitmap | undefined
   try {
     bitmap = await createImageBitmap(file)
+    onSize?.({ width: bitmap.width, height: bitmap.height })
     const longestSide = Math.max(bitmap.width, bitmap.height)
     if (longestSide <= 2_000 && file.size <= 2.5 * 1024 * 1024) return file
     const scale = Math.min(1, 2_000 / longestSide)
@@ -87,4 +88,21 @@ export async function optimiseWhiteboardImageUpload(file: File): Promise<File> {
   } finally {
     bitmap?.close()
   }
+}
+
+export async function prepareWhiteboardImage(file: File) {
+  let size: { width: number; height: number } | undefined
+  const upload = await optimiseWhiteboardImageUpload(file, (dimensions) => { size = dimensions })
+  if (!size) {
+    // GIFs and SVGs retain their original file; decode only to read dimensions.
+    const url = URL.createObjectURL(upload)
+    try {
+      const image = new Image()
+      image.src = url
+      await image.decode()
+      size = { width: image.naturalWidth, height: image.naturalHeight }
+    } finally { URL.revokeObjectURL(url) }
+  }
+  if (!size.width || !size.height) throw new Error('This image has no readable dimensions.')
+  return { upload, size }
 }

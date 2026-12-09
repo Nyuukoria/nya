@@ -7,13 +7,15 @@ import { Navigate } from 'react-router-dom'
 import { ErrorNotice, LoadingState } from '../../components/Feedback'
 import { adminApi } from '../../lib/api'
 import { newId } from '../../lib/format'
-import { cachedWhiteboardImage, dropWhiteboardImage, keepOnlyWhiteboardImages, optimiseWhiteboardImageUpload, peekWhiteboardImage, reliableWhiteboardMediaUrl } from '../../lib/whiteboard-image-cache'
+import { cachedWhiteboardImage, dropWhiteboardImage, keepOnlyWhiteboardImages, optimiseWhiteboardImageUpload, peekWhiteboardImage, prepareWhiteboardImage, reliableWhiteboardMediaUrl } from '../../lib/whiteboard-image-cache'
+import { fitWhiteboardImage, resizeWhiteboardImage } from '../../lib/whiteboard-image-layout'
 import { duplicateWhiteboardStrokes, flattenWhiteboardTree, selectedWhiteboardText, selectionWithEraserMasks, strokeBounds, strokesInsideLasso } from '../../lib/whiteboard-utils'
 import type { WhiteboardBackground, WhiteboardBoard, WhiteboardPageData, WhiteboardPoint, WhiteboardStroke, WhiteboardTool } from '../../types'
 import { StudioNav, useStudioSession } from './StudioPages'
 
 const BOARD_WIDTH = 1240
 const BOARD_HEIGHT = 1754
+const shapeTools: WhiteboardTool[] = ['line', 'arrow', 'circle', 'rectangle']
 const COLLAPSED_BOARDS_KEY = 'nya-collapsed-whiteboards-v1'
 const LOCKED_BOARD_IDS_KEY = 'nya-locked-board-ids-v1'
 const LAST_BOARD_KEY = 'nya-last-whiteboard-v1'
@@ -183,7 +185,7 @@ export function WhiteboardPage() {
   const [pastePlacement, setPastePlacement] = useState(false)
   const [collapsedBoardIds, setCollapsedBoardIds] = useState<Set<string>>(readCollapsedBoards)
   const [editor, setEditor] = useState<{ kind: 'text' | 'note'; point: WhiteboardPoint; value: string } | null>(null)
-  const drag = useRef<{ ids: string[]; start: WhiteboardPoint; originals: Map<string, WhiteboardPoint[]>; latestStrokes: WhiteboardStroke[] } | null>(null)
+  const drag = useRef<{ ids: Set<string>; start: WhiteboardPoint; dx: number; dy: number; strokes: WhiteboardStroke[] } | null>(null)
   const activeLasso = useRef<WhiteboardPoint[] | null>(null)
   const touchPoints = useRef(new Map<number, { x: number; y: number }>())
   const pinch = useRef<{ distance: number; zoom: number; x: number; y: number } | null>(null)
@@ -199,10 +201,14 @@ export function WhiteboardPage() {
   })
   const board = useMemo(() => boards.find((candidate) => candidate.id === activeId), [activeId, boards])
   const page = useMemo(() => board?.pages.find((candidate) => candidate.id === activePageId) || board?.pages[0], [activePageId, board])
+  const currentView = useRef({ boardId: board?.id, pageId: page?.id })
+  useLayoutEffect(() => { currentView.current = { boardId: board?.id, pageId: page?.id } }, [board?.id, page?.id])
   const visibleBoards = useMemo(() => flattenWhiteboardTree(boards, collapsedBoardIds, boardQuery), [boardQuery, boards, collapsedBoardIds])
   const parentBoard = board?.parentId ? boards.find((candidate) => candidate.id === board.parentId) : undefined
   const primarySelected = page?.strokes.find((item) => item.id === selectedIds[0])
-  const selectedText = page ? selectedWhiteboardText(page.strokes, selectedIds) : ''
+  const selectedImage = selectedIds.length === 1 && primarySelected?.tool === 'image' ? primarySelected : undefined
+  const selectedText = useMemo(() => selectedIds.length && page ? selectedWhiteboardText(page.strokes, selectedIds) : '', [page?.strokes, selectedIds])
+  const animatedImages = useMemo(() => page?.strokes.filter((stroke) => isAnimatedImage(stroke) && stroke.points[0]) ?? [], [page?.strokes])
   const activeColour = tool === 'highlighter' ? markerColour : colour
   const paperFactor = (page?.paperSize === 'a3' ? 1.414 : page?.paperSize === 'letter' ? .97 : 1) * ((page?.pageScale || 100) / 100)
   const paperWidth = (page?.orientation === 'landscape' ? BOARD_HEIGHT : BOARD_WIDTH) * paperFactor
@@ -456,9 +462,19 @@ export function WhiteboardPage() {
 
   function clearLassoCanvas() { lassoCanvasRef.current?.getContext('2d')?.clearRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT) }
 
+  function moveSelected(session: NonNullable<typeof drag.current>, updatedAt?: string) {
+    return session.strokes.map((stroke) => session.ids.has(stroke.id)
+      ? { ...stroke, updatedAt: updatedAt ?? stroke.updatedAt, points: stroke.points.map((point) => ({ ...point, x: point.x + session.dx, y: point.y + session.dy })) }
+      : stroke)
+  }
+
   function beginStroke(event: React.PointerEvent<HTMLCanvasElement>) {
     if (!board || !page || (stylusOnly && event.pointerType !== 'pen' && event.pointerType !== 'touch')) return
     if (drawingPointer.current !== null) return
+    if (event.pointerType === 'pen' && touchPoints.current.size) {
+      touchPoints.current.clear(); pinch.current = null; panGesture.current = null
+      cancelAnimationFrame(gestureFrame.current); gestureFrame.current = 0
+    }
     if (pastePlacement) {
       event.preventDefault(); void pasteSelection(pointFromEvent(event)); setPastePlacement(false); return
     }
@@ -493,8 +509,7 @@ export function WhiteboardPage() {
       if (hit) {
         drawingPointer.current = event.pointerId
         event.currentTarget.setPointerCapture(event.pointerId)
-        const selectedSet = new Set(ids)
-        drag.current = { ids, start: point, originals: new Map(page.strokes.filter((stroke) => selectedSet.has(stroke.id)).map((stroke) => [stroke.id, stroke.points.map((item) => ({ ...item }))])), latestStrokes: page.strokes }
+        drag.current = { ids: new Set(ids), start: point, dx: 0, dy: 0, strokes: page.strokes }
         setPast((history) => addHistory(history, page.strokes)); setFuture([])
       }
       return
@@ -503,7 +518,7 @@ export function WhiteboardPage() {
     drawingPointer.current = event.pointerId
     const stroke: WhiteboardStroke = { id: newId('stroke'), tool, colour: activeColour, size: tool === 'highlighter' ? markerSize : tool === 'eraser' ? Math.max(18, size * 2.5) : size, opacity: tool === 'highlighter' ? markerOpacity / 100 : undefined, points: [point], updatedAt: new Date().toISOString() }
     activeStroke.current = stroke
-    const context = event.currentTarget.getContext('2d'); if (context) drawStroke(context, stroke)
+    const context = (shapeTools.includes(tool) ? lassoCanvasRef.current : event.currentTarget)?.getContext('2d'); if (context) drawStroke(context, stroke)
   }
 
   function continueStroke(event: React.PointerEvent<HTMLCanvasElement>) {
@@ -514,8 +529,10 @@ export function WhiteboardPage() {
           gestureFrame.current = 0
           const start = pinch.current, [a, b] = touchPoints.current.values()
           if (!start || !a || !b) return
+          const distance = Math.hypot(a.x - b.x, a.y - b.y)
+          if (fitPage && Math.abs(distance - start.distance) < 6) return
           zoomAnchor.current = { x: start.x, y: start.y, clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 }
-          const target = Math.min(200, Math.max(Math.min(10, start.zoom), start.zoom * Math.hypot(a.x - b.x, a.y - b.y) / start.distance))
+          const target = Math.min(200, Math.max(Math.min(10, start.zoom), start.zoom * distance / start.distance))
           restoreZoomAnchor()
           setFitPage(false); setZoom(target)
         })
@@ -545,19 +562,18 @@ export function WhiteboardPage() {
       return
     }
     if (drag.current && page) {
-      const point = pointFromEvent(event); const dx = point.x - drag.current.start.x; const dy = point.y - drag.current.start.y
-      const now = new Date().toISOString()
-      const strokes = page.strokes.map((stroke) => { const original = drag.current?.originals.get(stroke.id); return original ? { ...stroke, updatedAt: now, points: original.map((item) => ({ ...item, x: item.x + dx, y: item.y + dy })) } : stroke })
-      drag.current.latestStrokes = strokes
+      const point = pointFromEvent(event)
+      drag.current.dx = point.x - drag.current.start.x
+      drag.current.dy = point.y - drag.current.start.y
       if (!dragPaintFrame.current) dragPaintFrame.current = window.requestAnimationFrame(() => {
         dragPaintFrame.current = undefined
         const context = canvasRef.current?.getContext('2d')
-        const latest = drag.current?.latestStrokes
-        if (!context || !latest) return
+        const session = drag.current
+        if (!context || !session) return
+        const latest = moveSelected(session)
         context.clearRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT)
         latest.forEach((item) => { try { drawStroke(context, item) } catch { /* A damaged object must not stop dragging. */ } })
-        const selectedSet = new Set(drag.current?.ids || [])
-        const bounds = latest.filter((item) => selectedSet.has(item.id)).map(strokeBounds).filter((value): value is NonNullable<typeof value> => Boolean(value))
+        const bounds = latest.filter((item) => session.ids.has(item.id)).map(strokeBounds).filter((value): value is NonNullable<typeof value> => Boolean(value))
         if (bounds.length) {
           const left = Math.min(...bounds.map((value) => value.left)); const top = Math.min(...bounds.map((value) => value.top)); const right = Math.max(...bounds.map((value) => value.right)); const bottom = Math.max(...bounds.map((value) => value.bottom))
           context.save(); context.strokeStyle = '#bd5d87'; context.lineWidth = 3; context.setLineDash([12, 8]); context.strokeRect(left - 6, top - 6, right - left + 12, bottom - top + 12); context.restore()
@@ -567,10 +583,11 @@ export function WhiteboardPage() {
     }
     const stroke = activeStroke.current
     if (!stroke || !event.currentTarget.hasPointerCapture(event.pointerId)) return
-    const point = pointFromEvent(event); const previous = stroke.points[stroke.points.length - 1]
-    if (['line', 'arrow', 'circle', 'rectangle'].includes(stroke.tool)) {
-      stroke.points = [stroke.points[0], point]
-      const context = event.currentTarget.getContext('2d'); if (context && page) { context.clearRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT); page.strokes.forEach((saved) => drawStroke(context, saved)); drawStroke(context, stroke) }
+    const previous = stroke.points[stroke.points.length - 1]
+    if (shapeTools.includes(stroke.tool)) {
+      stroke.points = [stroke.points[0], pointFromEvent(event)]
+      const context = lassoCanvasRef.current?.getContext('2d')
+      if (context) { context.clearRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT); drawStroke(context, stroke) }
       return
     }
     const context = event.currentTarget.getContext('2d')
@@ -602,11 +619,12 @@ export function WhiteboardPage() {
     if (drag.current) {
       if (dragPaintFrame.current) { window.cancelAnimationFrame(dragPaintFrame.current); dragPaintFrame.current = undefined }
       if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
-      const latestStrokes = drag.current.latestStrokes; drag.current = null
+      const session = drag.current; drag.current = null
+      if (!session.dx && !session.dy) { setSelectedIds([...session.ids]); return }
       const current = boardsRef.current.find((candidate) => candidate.id === activeId)
       const currentPage = current?.pages.find((candidate) => candidate.id === activePageId)
       if (current && currentPage) {
-        const now = new Date().toISOString(); const next = { ...current, pages: current.pages.map((item) => item.id === currentPage.id ? { ...item, strokes: latestStrokes, updatedAt: now } : item), updatedAt: now }
+        const now = new Date().toISOString(); const next = { ...current, pages: current.pages.map((item) => item.id === currentPage.id ? { ...item, strokes: moveSelected({ ...session, strokes: item.strokes }, now), updatedAt: now } : item), updatedAt: now }
         commitBoard(next)
       }
       return
@@ -615,6 +633,7 @@ export function WhiteboardPage() {
     if (!stroke) return
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
     activeStroke.current = null
+    if (shapeTools.includes(stroke.tool)) clearLassoCanvas()
     const current = boardsRef.current.find((candidate) => candidate.id === activeId)
     const currentPage = current?.pages.find((candidate) => candidate.id === activePageId)
     if (!current || !currentPage) return
@@ -707,10 +726,34 @@ export function WhiteboardPage() {
     setPast((history) => addHistory(history, page.strokes)); updatePage((current) => ({ strokes: [...current.strokes, stroke] })); setSelectedIds([stroke.id]); setTool('select')
   }
 
-  async function importImage(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]; if (!file || !page) return
+  async function addPageImage(file: File, dropPoint?: WhiteboardPoint) {
+    if (!board || !page || uploadingImage) return
+    const paper = paperRef.current?.getBoundingClientRect()
+    const view = scrollRef.current?.getBoundingClientRect()
+    const center = paper && view ? {
+      x: (Math.max(paper.left, view.left) + Math.min(paper.right, view.right) - 2 * paper.left) / 2 / paper.width * BOARD_WIDTH,
+      y: (Math.max(paper.top, view.top) + Math.min(paper.bottom, view.bottom) - 2 * paper.top) / 2 / paper.height * BOARD_HEIGHT,
+    } : { x: BOARD_WIDTH / 2, y: BOARD_HEIGHT / 2 }
     setUploadingImage(true)
-    try { const upload = await optimiseWhiteboardImageUpload(file); const { asset } = await adminApi.upload(upload); const stroke: WhiteboardStroke = { id: newId('image'), tool: 'image', colour: '#253a35', size: 1, imageUrl: asset.url, width: 480, height: 340, points: [{ x: 100, y: 100, pressure: .5 }], updatedAt: new Date().toISOString() }; updatePage((current) => ({ strokes: [...current.strokes, stroke] })); setSelectedIds([stroke.id]); setTool('select') } catch (reason) { setError(reason instanceof Error ? reason.message : 'The image could not be imported.') } finally { setUploadingImage(false); event.target.value = '' }
+    try {
+      const { upload, size } = await prepareWhiteboardImage(file)
+      const { asset } = await adminApi.upload(upload)
+      const scaleRatio = (paperWidth / BOARD_WIDTH) / (paperHeight / BOARD_HEIGHT)
+      const dimensions = fitWhiteboardImage(size, { width: 620, height: 760 }, scaleRatio)
+      const x = Math.max(0, Math.min(BOARD_WIDTH - dimensions.width, dropPoint?.x ?? center.x - dimensions.width / 2))
+      const y = Math.max(0, Math.min(BOARD_HEIGHT - dimensions.height, dropPoint?.y ?? center.y - dimensions.height / 2))
+      const stroke: WhiteboardStroke = { id: newId('image'), tool: 'image', colour: '#253a35', size: 1, imageUrl: asset.url, ...dimensions, points: [{ x, y, pressure: .5 }], updatedAt: new Date().toISOString() }
+      updatePage((current) => ({ strokes: [...current.strokes, stroke] }), page.id)
+      if (currentView.current.pageId === page.id && currentView.current.boardId === board.id) { setSelectedIds([stroke.id]); setTool('select') }
+      setError('')
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'The image could not be imported.') }
+    finally { setUploadingImage(false) }
+  }
+
+  function importImage(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (file) void addPageImage(file)
   }
 
   async function importCoverArt(event: React.ChangeEvent<HTMLInputElement>) {
@@ -728,7 +771,7 @@ export function WhiteboardPage() {
     event.preventDefault(); if (!page || !board) return
     const rect = paperRef.current?.getBoundingClientRect(); const point = rect ? { x: Math.max(0, Math.min(BOARD_WIDTH - 80, (event.clientX - rect.left) * BOARD_WIDTH / rect.width)), y: Math.max(0, Math.min(BOARD_HEIGHT - 80, (event.clientY - rect.top) * BOARD_HEIGHT / rect.height)), pressure: .5 } : { x: 120, y: 120, pressure: .5 }
     const file = [...event.dataTransfer.files].find((item) => item.type.startsWith('image/'))
-    if (file) { setUploadingImage(true); try { const upload = await optimiseWhiteboardImageUpload(file); const { asset } = await adminApi.upload(upload); const stroke: WhiteboardStroke = { id: newId('image'), tool: 'image', colour: '#253a35', size: 1, imageUrl: asset.url, text: file.name.replace(/\.[^.]+$/, ''), width: 480, height: 340, points: [point], updatedAt: new Date().toISOString() }; updatePage((current) => ({ strokes: [...current.strokes, stroke] })); setSelectedIds([stroke.id]); setTool('select') } catch (reason) { setError(reason instanceof Error ? reason.message : 'The image could not be imported.') } finally { setUploadingImage(false) }; return }
+    if (file) { await addPageImage(file, point); return }
     const raw = event.dataTransfer.getData('application/x-nya-page') || event.dataTransfer.getData('application/x-nya-board'); if (!raw) return
     try { const reference = JSON.parse(raw) as { boardId: string; pageId?: string; title: string }; const url = `/notebooks?board=${encodeURIComponent(reference.boardId)}${reference.pageId ? `&page=${encodeURIComponent(reference.pageId)}` : ''}`; const stroke: WhiteboardStroke = { id: newId('link'), tool: 'link', colour, size: 28, fontSize: 28, fontFamily, bold: true, underline: false, text: `↗ ${reference.title}`, url, width: 430, height: 120, points: [point], updatedAt: new Date().toISOString() }; updatePage((current) => ({ strokes: [...current.strokes, stroke] })); setSelectedIds([stroke.id]); setTool('select') } catch { setError('That notebook reference could not be added.') }
   }
@@ -775,9 +818,9 @@ export function WhiteboardPage() {
     commitBoard(next)
   }
 
-  function updatePage(patch: Partial<WhiteboardPageData> | ((current: WhiteboardPageData) => Partial<WhiteboardPageData>)) {
+  function updatePage(patch: Partial<WhiteboardPageData> | ((current: WhiteboardPageData) => Partial<WhiteboardPageData>), targetPageId = activePageId) {
     const current = boardsRef.current.find((candidate) => candidate.id === activeId)
-    const currentPage = current?.pages.find((candidate) => candidate.id === activePageId)
+    const currentPage = current?.pages.find((candidate) => candidate.id === targetPageId)
     if (!current || !currentPage) return
     const updatedAt = new Date().toISOString()
     const resolved = typeof patch === 'function' ? patch(currentPage) : patch
@@ -822,25 +865,16 @@ export function WhiteboardPage() {
   async function importPageFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file || !board) return
+    if (!file || !board || uploadingImage) return
     try {
       let imported: WhiteboardPageData
       if (file.type.startsWith('image/')) {
         setUploadingImage(true)
-        const latestBoard = boardsRef.current.find((candidate) => candidate.id === activeId) || board
-        const importedAt = new Date().toISOString()
-        const upload = await optimiseWhiteboardImageUpload(file)
-        const previewUrl = URL.createObjectURL(upload)
-        imported = { id: newId('page'), name: file.name.replace(/\.[^.]+$/, '') || 'Imported page', background: 'plain', paperSize: 'a3', pageScale: 100, orientation: 'portrait', rulingSize: 20, accentColour: latestBoard.pages[0]?.accentColour || '#bd5d87', strokes: [{ id: newId('image'), tool: 'image', colour: '#000000', size: 1, points: [{ x: 40, y: 40, pressure: .5 }], imageUrl: previewUrl, width: 1160, height: 1640, updatedAt: importedAt }], updatedAt: importedAt }
-        const optimistic = { ...latestBoard, pages: [...latestBoard.pages, imported], updatedAt: new Date().toISOString() }
-        boardsRef.current = boardsRef.current.map((candidate) => candidate.id === latestBoard.id ? optimistic : candidate)
-        setBoards(boardsRef.current); setActivePageId(imported.id); setPast([]); setFuture([]); setError('')
+        const { upload, size } = await prepareWhiteboardImage(file)
         const { asset } = await adminApi.upload(upload)
-        dropWhiteboardImage(previewUrl); URL.revokeObjectURL(previewUrl)
-        const latest = boardsRef.current.find((candidate) => candidate.id === latestBoard.id) || optimistic
-        const next = { ...latest, pages: latest.pages.map((candidate) => candidate.id === imported.id ? { ...candidate, strokes: candidate.strokes.map((stroke) => stroke.imageUrl === previewUrl ? { ...stroke, imageUrl: asset.url } : stroke) } : candidate), updatedAt: new Date().toISOString() }
-        commitBoard(next)
-        return
+        const dimensions = fitWhiteboardImage(size, { width: BOARD_WIDTH - 80, height: BOARD_HEIGHT - 80 })
+        const importedAt = new Date().toISOString()
+        imported = { id: newId('page'), name: file.name.replace(/\.[^.]+$/, '') || 'Imported page', background: 'plain', paperSize: 'a3', pageScale: 100, orientation: 'portrait', rulingSize: 20, accentColour: board.pages[0]?.accentColour || '#bd5d87', strokes: [{ id: newId('image'), tool: 'image', colour: '#000000', size: 1, points: [{ x: (BOARD_WIDTH - dimensions.width) / 2, y: (BOARD_HEIGHT - dimensions.height) / 2, pressure: .5 }], imageUrl: asset.url, ...dimensions, updatedAt: importedAt }], updatedAt: importedAt }
       } else {
         const payload = JSON.parse(await file.text()) as { format?: string; page?: WhiteboardPageData } | WhiteboardPageData
         const candidate = 'page' in payload && payload.page ? payload.page : payload as WhiteboardPageData
@@ -848,9 +882,12 @@ export function WhiteboardPage() {
         const importedAt = new Date().toISOString()
         imported = { ...candidate, id: newId('page'), name: `${candidate.name || 'Imported page'} (imported)`, strokes: candidate.strokes.map((stroke) => ({ ...stroke, id: newId(stroke.tool), updatedAt: importedAt })), deletedStrokeIds: [], updatedAt: importedAt }
       }
-      const latestBoard = boardsRef.current.find((candidate) => candidate.id === activeId) || board
+      const latestBoard = boardsRef.current.find((candidate) => candidate.id === activeId)
+      if (!latestBoard) return
       const next = { ...latestBoard, pages: [...latestBoard.pages, imported], updatedAt: new Date().toISOString() }
-      commitBoard(next); setActivePageId(imported.id); setPast([]); setFuture([]); setError('')
+      commitBoard(next)
+      if (currentView.current.boardId === board.id) { setActivePageId(imported.id); setSelectedIds([]); setPast([]); setFuture([]) }
+      setError('')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The page could not be imported.')
     } finally { setUploadingImage(false) }
@@ -891,7 +928,7 @@ export function WhiteboardPage() {
           {tool === 'highlighter' ? <div className="marker-controls"><label className="stroke-size" title="Marker width in pixels"><Highlighter size={13} /><input type="range" min="6" max="80" step="1" value={markerSize} onChange={(event) => setMarkerSize(Number(event.target.value))} aria-label="Marker width slider" /><input className="precise-number" type="number" min="6" max="80" step="1" value={markerSize} onChange={(event) => setMarkerSize(Math.max(6, Math.min(80, Number(event.target.value) || 6)))} aria-label="Exact marker width" /><span>px</span></label><label className="marker-opacity" title="Marker opacity">Opacity <input type="range" min="10" max="60" step="1" value={markerOpacity} onChange={(event) => setMarkerOpacity(Number(event.target.value))} /><input className="precise-number" type="number" min="10" max="60" step="1" value={markerOpacity} onChange={(event) => setMarkerOpacity(Math.max(10, Math.min(60, Number(event.target.value) || 10)))} /><span>%</span></label></div> : <label className="stroke-size" title="Brush size in pixels"><Minus size={13} /><input type="range" min="0.5" max="80" step="0.5" value={size} onChange={(event) => setSize(Number(event.target.value))} aria-label="Brush size slider" /><input className="precise-number" type="number" min="0.5" max="80" step="0.5" value={size} onChange={(event) => setSize(Math.max(.5, Math.min(80, Number(event.target.value) || .5)))} aria-label="Exact brush size" /><span>px</span><Plus size={13} /></label>}
           <div className="tool-group history-tools"><button type="button" onClick={undo} disabled={!past.length} title="Undo"><Undo2 size={18} /></button><button type="button" onClick={redo} disabled={!future.length} title="Redo"><Redo2 size={18} /></button></div>
           {tool === 'text' && <><select value={fontFamily} onChange={(event) => setFontFamily(event.target.value as typeof fontFamily)} aria-label="Text style"><option value="handwritten">Handwritten</option><option value="sans">Clean sans</option><option value="serif">Classic serif</option><option value="mono">Monospace</option></select><label className="font-size-control">Text <input type="number" min="10" max="160" value={fontSize} onChange={(event) => setFontSize(Math.max(10, Math.min(160, Number(event.target.value))))} /></label><button type="button" className={bold ? 'format-button is-active' : 'format-button'} onClick={() => setBold((value) => !value)} title="Bold"><Bold size={16} /></button><button type="button" className={italic ? 'format-button is-active' : 'format-button'} onClick={() => setItalic((value) => !value)} title="Italic"><Italic size={16} /></button><button type="button" className={underline ? 'format-button is-active' : 'format-button'} onClick={() => setUnderline((value) => !value)} title="Underline"><Underline size={16} /></button></>}
-          {(selectedIds.length > 0 || clipboardStrokes.length > 0) && <div className="whiteboard-selection-panel"><span>{pastePlacement ? 'Tap the paper to place' : selectedIds.length ? selectedIds.length === 1 ? '1 object' : `${selectedIds.length} marks grouped` : `${clipboardStrokes.length} copied`}</span>{selectedIds.length > 0 && <><label>Size <input type="range" min="10" max="800" value={primarySelected?.width || primarySelected?.fontSize || primarySelected?.size || 36} onChange={(event) => { const value = Number(event.target.value); updateSelected(primarySelected?.tool === 'image' || primarySelected?.tool === 'note' || primarySelected?.tool === 'link' ? { width: value, height: Math.max(60, value * .7) } : primarySelected?.tool === 'text' ? { fontSize: Math.min(160, value) } : { size: Math.min(100, value) }) }} /></label><button type="button" onClick={() => { void copySelection() }} title="Copy selected objects (Ctrl/Cmd+C)"><Copy size={15} /></button><button type="button" onClick={() => { void copySelection(true) }} title="Cut selected objects (Ctrl/Cmd+X)"><Scissors size={15} /></button></>}<button type="button" className={pastePlacement ? 'is-active' : ''} onClick={() => setPastePlacement((value) => !value)} title="Tap where copied objects should be pasted"><ClipboardPaste size={15} />{pastePlacement ? 'Cancel' : 'Place'}</button>{selectedIds.length > 0 && <><button type="button" onClick={captionSelected} title="Edit text or image caption"><TextCursorInput size={15} /></button><button type="button" onClick={() => updateSelected({ bold: !primarySelected?.bold })} title="Bold"><Bold size={15} /></button><button type="button" onClick={() => updateSelected({ italic: !primarySelected?.italic })} title="Italic"><Italic size={15} /></button><button type="button" onClick={() => updateSelected({ underline: !primarySelected?.underline })} title="Underline"><Underline size={15} /></button><button type="button" onClick={linkSelected} title="Add link"><Link2 size={15} /></button><button type="button" onClick={deleteSelected} title="Delete selected objects"><Trash2 size={15} /></button></>}</div>}
+          {(selectedIds.length > 0 || clipboardStrokes.length > 0) && <div className="whiteboard-selection-panel"><span>{pastePlacement ? 'Tap the paper to place' : selectedIds.length ? selectedIds.length === 1 ? '1 object' : `${selectedIds.length} marks grouped` : `${clipboardStrokes.length} copied`}</span>{selectedIds.length > 0 && <><label>{selectedImage ? 'Image width · locked ratio' : 'Size'} <input type="range" min={selectedImage ? 1 : 10} max={selectedImage ? BOARD_WIDTH : 800} value={primarySelected?.width || primarySelected?.fontSize || primarySelected?.size || 36} onChange={(event) => { const value = Number(event.target.value); updateSelected(selectedImage ? resizeWhiteboardImage(selectedImage.width || 420, selectedImage.height || 300, value / (selectedImage.width || 420)) : primarySelected?.tool === 'note' || primarySelected?.tool === 'link' ? { width: value, height: Math.max(60, value * .7) } : primarySelected?.tool === 'text' ? { fontSize: Math.min(160, value) } : { size: Math.min(100, value) }) }} /></label><button type="button" onClick={() => { void copySelection() }} title="Copy selected objects (Ctrl/Cmd+C)"><Copy size={15} /></button><button type="button" onClick={() => { void copySelection(true) }} title="Cut selected objects (Ctrl/Cmd+X)"><Scissors size={15} /></button></>}<button type="button" className={pastePlacement ? 'is-active' : ''} onClick={() => setPastePlacement((value) => !value)} title="Tap where copied objects should be pasted"><ClipboardPaste size={15} />{pastePlacement ? 'Cancel' : 'Place'}</button>{selectedIds.length > 0 && <><button type="button" onClick={captionSelected} title="Edit text or image caption"><TextCursorInput size={15} /></button><button type="button" onClick={() => updateSelected({ bold: !primarySelected?.bold })} title="Bold"><Bold size={15} /></button><button type="button" onClick={() => updateSelected({ italic: !primarySelected?.italic })} title="Italic"><Italic size={15} /></button><button type="button" onClick={() => updateSelected({ underline: !primarySelected?.underline })} title="Underline"><Underline size={15} /></button><button type="button" onClick={linkSelected} title="Add link"><Link2 size={15} /></button><button type="button" onClick={deleteSelected} title="Delete selected objects"><Trash2 size={15} /></button></>}</div>}
           <select value={page.background} onChange={(event) => updatePage({ background: event.target.value as WhiteboardBackground })} aria-label="Paper background"><option value="plain">Plain paper</option><option value="grid">Squared paper</option><option value="lined">Ruled paper</option><option value="dots">Dot paper</option><option value="margin">Ruled + margin</option><option value="cornell">Cornell notes</option><option value="checklist">Checklist</option></select>
           <select value={page.paperSize || 'a3'} onChange={(event) => updatePage({ paperSize: event.target.value as WhiteboardPageData['paperSize'] })} aria-label="Paper size"><option value="a4">A4</option><option value="a3">A3 large</option><option value="letter">Letter</option></select>
           <label className="ruling-size">Page size <input type="range" min="50" max="250" step="1" value={page.pageScale || 100} onChange={(event) => updatePage({ pageScale: Number(event.target.value) })} aria-label="Page size slider" /><input className="precise-number" type="number" min="50" max="250" step="1" value={page.pageScale || 100} onChange={(event) => updatePage({ pageScale: Math.max(50, Math.min(250, Number(event.target.value) || 100)) })} aria-label="Exact page size" /><span>%</span></label>
@@ -900,7 +937,7 @@ export function WhiteboardPage() {
           <label className="stylus-toggle"><input type="checkbox" checked={stylusOnly} onChange={(event) => setStylusOnly(event.target.checked)} /><MousePointer2 size={15} />Stylus only</label>
           <div className="zoom-control"><button type="button" className={fitPage ? 'is-active' : ''} onClick={() => { zoomAnchor.current = null; setFitPage(true) }} title="Fit the complete page"><Maximize2 size={16} /></button><button type="button" onClick={() => changeZoom(effectiveZoom / 1.15)} title="Zoom out"><ZoomOut size={16} /></button><input type="range" min="1" max="200" step="1" value={Math.round(effectiveZoom)} onChange={(event) => changeZoom(Number(event.target.value))} aria-label="Page zoom slider" /><input className="precise-number" type="number" min="1" max="200" step="1" value={Math.round(effectiveZoom)} onChange={(event) => { if (event.target.valueAsNumber > 0) changeZoom(event.target.valueAsNumber) }} aria-label="Exact page zoom" /><span>%</span><button type="button" onClick={() => changeZoom(effectiveZoom * 1.15)} title="Zoom in"><ZoomIn size={16} /></button></div>
         </div>
-        <div ref={scrollRef} className={`whiteboard-scroll ${fitPage ? 'is-fit' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={dropOnPage}><div ref={paperRef} className={`whiteboard-paper size-${page.paperSize || 'a4'} orientation-${page.orientation || 'portrait'} background-${page.background}`} style={{ width: `${displayWidth}px`, height: `${displayHeight}px`, '--ruling-x': `${(page.rulingSize || 20) / BOARD_WIDTH * 100}%`, '--ruling-y': `${(page.rulingSize || 20) / BOARD_HEIGHT * 100}%` } as React.CSSProperties}><canvas ref={canvasRef} width={BOARD_WIDTH} height={BOARD_HEIGHT} onPointerDown={beginStroke} onPointerMove={continueStroke} onPointerUp={finishStroke} onPointerCancel={finishStroke} onPointerEnter={(event) => updateBrushCursor(event)} onPointerLeave={(event) => updateBrushCursor(event, false)} />{page.strokes.filter((stroke) => isAnimatedImage(stroke) && stroke.points[0]).map((stroke) => <img key={`live-${stroke.id}`} className="whiteboard-live-gif" src={reliableWhiteboardMediaUrl(stroke.imageUrl || '')} alt="" style={{ left: `${stroke.points[0].x / BOARD_WIDTH * 100}%`, top: `${stroke.points[0].y / BOARD_HEIGHT * 100}%`, width: `${(stroke.width || 420) / BOARD_WIDTH * 100}%`, height: `${(stroke.height || 300) / BOARD_HEIGHT * 100}%` }} />)}<canvas ref={lassoCanvasRef} className="whiteboard-lasso-layer" width={tool === 'lasso' ? BOARD_WIDTH : 1} height={tool === 'lasso' ? BOARD_HEIGHT : 1} aria-hidden="true" /><div ref={brushCursorRef} className={`whiteboard-brush-cursor is-${tool}`} aria-hidden="true" />{editor && <><textarea autoFocus className={`whiteboard-inline-editor ${editor.kind === 'note' ? 'is-note' : ''}`} style={{ left: `${editor.point.x / BOARD_WIDTH * 100}%`, top: `${editor.point.y / BOARD_HEIGHT * 100}%`, width: `${(editor.kind === 'note' ? 320 : Math.min(600, BOARD_WIDTH - editor.point.x - 20)) * paperScale.y}px`, minHeight: `${(editor.kind === 'note' ? 230 : Math.max(70, fontSize * 2.7)) * paperScale.y}px`, padding: editor.kind === 'note' ? `${24 * paperScale.y}px` : '0', fontFamily: fontFamilies[fontFamily], fontSize: `${fontSize * paperScale.y}px`, lineHeight: 1.25, transform: `scaleX(${paperScale.x / Math.max(.001, paperScale.y)})`, transformOrigin: 'top left' }} value={editor.value} onChange={(event) => setEditor({ ...editor, value: event.target.value })} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') commitEditor(); if (event.key === 'Escape') setEditor(null) }} placeholder={editor.kind === 'note' ? 'Write a little note…' : 'Type directly on the page…'} /><div className="whiteboard-inline-actions" style={{ left: `${editor.point.x / BOARD_WIDTH * 100}%`, top: `${editor.point.y / BOARD_HEIGHT * 100}%` }}><button type="button" onClick={commitEditor}><Check size={14} />Place</button><button type="button" onClick={() => setEditor(null)}><X size={14} /></button></div></>}</div></div>
+        <div ref={scrollRef} className={`whiteboard-scroll ${fitPage ? 'is-fit' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={dropOnPage}><div ref={paperRef} className={`whiteboard-paper size-${page.paperSize || 'a4'} orientation-${page.orientation || 'portrait'} background-${page.background}`} style={{ width: `${displayWidth}px`, height: `${displayHeight}px`, '--ruling-x': `${(page.rulingSize || 20) / BOARD_WIDTH * 100}%`, '--ruling-y': `${(page.rulingSize || 20) / BOARD_HEIGHT * 100}%` } as React.CSSProperties}><canvas ref={canvasRef} width={BOARD_WIDTH} height={BOARD_HEIGHT} onPointerDown={beginStroke} onPointerMove={continueStroke} onPointerUp={finishStroke} onPointerCancel={finishStroke} onPointerEnter={(event) => updateBrushCursor(event)} onPointerLeave={(event) => updateBrushCursor(event, false)} />{animatedImages.map((stroke) => <img key={`live-${stroke.id}`} className="whiteboard-live-gif" src={reliableWhiteboardMediaUrl(stroke.imageUrl || '')} alt="" style={{ left: `${stroke.points[0].x / BOARD_WIDTH * 100}%`, top: `${stroke.points[0].y / BOARD_HEIGHT * 100}%`, width: `${(stroke.width || 420) / BOARD_WIDTH * 100}%`, height: `${(stroke.height || 300) / BOARD_HEIGHT * 100}%` }} />)}<canvas ref={lassoCanvasRef} className="whiteboard-lasso-layer" width={(tool === 'lasso' || shapeTools.includes(tool)) ? BOARD_WIDTH : 1} height={(tool === 'lasso' || shapeTools.includes(tool)) ? BOARD_HEIGHT : 1} aria-hidden="true" /><div ref={brushCursorRef} className={`whiteboard-brush-cursor is-${tool}`} aria-hidden="true" />{editor && <><textarea autoFocus className={`whiteboard-inline-editor ${editor.kind === 'note' ? 'is-note' : ''}`} style={{ left: `${editor.point.x / BOARD_WIDTH * 100}%`, top: `${editor.point.y / BOARD_HEIGHT * 100}%`, width: `${(editor.kind === 'note' ? 320 : Math.min(600, BOARD_WIDTH - editor.point.x - 20)) * paperScale.y}px`, minHeight: `${(editor.kind === 'note' ? 230 : Math.max(70, fontSize * 2.7)) * paperScale.y}px`, padding: editor.kind === 'note' ? `${24 * paperScale.y}px` : '0', fontFamily: fontFamilies[fontFamily], fontSize: `${fontSize * paperScale.y}px`, lineHeight: 1.25, transform: `scaleX(${paperScale.x / Math.max(.001, paperScale.y)})`, transformOrigin: 'top left' }} value={editor.value} onChange={(event) => setEditor({ ...editor, value: event.target.value })} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') commitEditor(); if (event.key === 'Escape') setEditor(null) }} placeholder={editor.kind === 'note' ? 'Write a little note…' : 'Type directly on the page…'} /><div className="whiteboard-inline-actions" style={{ left: `${editor.point.x / BOARD_WIDTH * 100}%`, top: `${editor.point.y / BOARD_HEIGHT * 100}%` }}><button type="button" onClick={commitEditor}><Check size={14} />Place</button><button type="button" onClick={() => setEditor(null)}><X size={14} /></button></div></>}</div></div>
         <p className="whiteboard-tip"><RotateCcw size={14} />With <strong>Stylus only</strong>, draw with the pen, drag the paper in any direction with one finger, and pinch with two fingers to zoom.</p>
       </section>}
       {confirmDelete && <div className="whiteboard-dialog-backdrop" role="presentation" onMouseDown={() => setConfirmDelete(null)}><section className="whiteboard-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-dialog-title" onMouseDown={(event) => event.stopPropagation()}><h2 id="delete-dialog-title">Delete {confirmDelete === 'board' ? 'notebook' : 'page'}?</h2><p>{confirmDelete === 'board' ? `“${board?.title}” and all its pages will be permanently removed.` : `“${page?.name}” will be permanently removed.`}</p><div><button type="button" onClick={() => setConfirmDelete(null)}>Keep it</button><button type="button" className="danger" onClick={() => { const action = confirmDelete; setConfirmDelete(null); if (action === 'board') void deleteBoard(); else deletePage() }}><Trash2 size={15} />Delete</button></div></section></div>}
