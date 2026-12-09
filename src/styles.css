@@ -1108,6 +1108,10 @@ label > small, .slide-media-field small { color: var(--ink-soft); font-size: .64
 .format-button { display:grid; place-items:center; width:34px; height:34px; border:1px solid var(--line); border-radius:9px; color:var(--ink-soft); background:rgba(255,255,255,.55); }
 .format-button.is-active, .zoom-control button.is-active { color:#fff; background:var(--sage-dark); }
 .custom-pen-colour input, .board-colour-picker input { width:28px; height:28px; padding:0; border:0; border-radius:8px; background:transparent; cursor:pointer; }
+/* Suppress browser double-tap zoom on the notebook routes without disabling
+   assistive browser pinch zoom outside the interactive drawing canvas. */
+html:has(.whiteboard-page, .public-notebooks-page),
+.whiteboard-scroll, .public-a4-stage { touch-action: manipulation; }
 .whiteboard-scroll.is-fit { overflow:hidden; }
 .whiteboard-paper canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .whiteboard-topbar > button.subboard-parent-button { max-width:150px; overflow:hidden; color:var(--ink-soft); text-overflow:ellipsis; white-space:nowrap; }
